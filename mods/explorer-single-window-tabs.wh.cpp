@@ -2,7 +2,7 @@
 // @id              explorer-single-window-tabs
 // @name            Explorer Single Window Tabs
 // @description     Redirects new File Explorer windows to open as tabs in a single existing window
-// @version         0.8
+// @version         0.8.1
 // @author          ALMAS CP
 // @github          https://github.com/almas-cp
 // @homepage        https://github.com/almas-cp
@@ -37,6 +37,10 @@ Hold **Shift** while opening a folder to force a separate window.
 #include <exdisp.h>
 #include <shlwapi.h>
 #include <string>
+#include <shldisp.h>
+#include <vector>
+#include <algorithm>
+#include <atomic>
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -49,7 +53,10 @@ Hold **Shift** while opening a folder to force a separate window.
 static const WCHAR kControlPanelCLSID[] =
     L"::{26EE0668-A00A-44D7-9371-BEB064C98683}";
 
-static HWND g_lastPrimaryWindow = nullptr;
+static const WCHAR kRedirectPending[] = L"Windhawk.SingleWindowTabs.Pending";
+static HANDLE g_redirectMutex = nullptr;
+static std::atomic<bool> g_stopping{false};
+static std::atomic<unsigned> g_workers{0};
 static thread_local bool g_creatingExplorerWindow = false;
 
 // Forward declaration (needed by RedirectThread before ShowWindow hook)
@@ -80,8 +87,7 @@ static bool IsRedirectablePath(const std::wstring& path) {
 // (e.g. Control Panel, or abort cases).
 // ---------------------------------------------------------------------------
 static void AbortRedirect(HWND hwnd) {
-    if (g_lastPrimaryWindow == hwnd)
-        g_lastPrimaryWindow = nullptr;
+    RemovePropW(hwnd, kRedirectPending);
 
     if (!IsWindow(hwnd))
         return;
@@ -101,6 +107,33 @@ static void AbortRedirect(HWND hwnd) {
 // Find an existing visible File Explorer window (not Control Panel).
 // Uses IShellWindows COM to check each window's actual path.
 // ---------------------------------------------------------------------------
+// Home and other virtual folders can have an empty LocationURL and no
+// IShellBrowser view. Their automation Document still exposes Folder.Self.Path.
+static std::wstring GetDocumentFolderPath(IWebBrowser2* browser) {
+    std::wstring path;
+    IDispatch* document = nullptr;
+    IShellFolderViewDual* view = nullptr;
+    Folder* folder = nullptr;
+    Folder2* folder2 = nullptr;
+    FolderItem* item = nullptr;
+    BSTR value = nullptr;
+    if (SUCCEEDED(browser->get_Document(&document)) && document &&
+        SUCCEEDED(document->QueryInterface(IID_PPV_ARGS(&view))) &&
+        SUCCEEDED(view->get_Folder(&folder)) && folder &&
+        SUCCEEDED(folder->QueryInterface(IID_PPV_ARGS(&folder2))) &&
+        SUCCEEDED(folder2->get_Self(&item)) && item &&
+        SUCCEEDED(item->get_Path(&value)) && value) {
+        path = value;
+    }
+    SysFreeString(value);
+    if (item) item->Release();
+    if (folder2) folder2->Release();
+    if (folder) folder->Release();
+    if (view) view->Release();
+    if (document) document->Release();
+    return path;
+}
+
 static HWND FindExistingExplorer(HWND exclude) {
     IShellWindows* pSW = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL,
@@ -128,7 +161,11 @@ static HWND FindExistingExplorer(HWND exclude) {
             HWND hwnd =
                 reinterpret_cast<HWND>(static_cast<ULONG_PTR>(hwndPtr));
 
-            if (hwnd && hwnd != exclude && IsWindowVisible(hwnd)) {
+            WCHAR className[64] = {};
+            if (hwnd && hwnd != exclude && IsWindowVisible(hwnd) &&
+                !GetPropW(hwnd, kRedirectPending) &&
+                GetClassNameW(hwnd, className, ARRAYSIZE(className)) &&
+                wcscmp(className, WC_CABINET) == 0) {
                 // Get the window's path to verify it's real File Explorer
                 std::wstring path;
 
@@ -186,6 +223,8 @@ static HWND FindExistingExplorer(HWND exclude) {
                         pSP->Release();
                     }
                 }
+
+                if (path.empty()) path = GetDocumentFolderPath(pBrowser);
 
                 // Only use this window if its path is redirectable
                 // (i.e. not Control Panel or other special shell locations)
@@ -293,6 +332,7 @@ static std::wstring GetExplorerWindowPath(HWND targetHwnd) {
                     }
                 }
 
+                if (result.empty()) result = GetDocumentFolderPath(pBrowser);
                 pBrowser->Release();
                 pDisp->Release();
                 break;
@@ -306,24 +346,44 @@ static std::wstring GetExplorerWindowPath(HWND targetHwnd) {
 }
 
 // ---------------------------------------------------------------------------
-// COM: Count current IShellWindows entries
+// Snapshot COM identities rather than relying on global ShellWindows order.
+// Keep references alive in this apartment until the redirect completes.
 // ---------------------------------------------------------------------------
-static int GetShellWindowCount() {
-    IShellWindows* pSW = nullptr;
+static bool SnapshotTabs(HWND primary, std::vector<IUnknown*>& tabs) {
+    IShellWindows* windows = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL,
-                                IID_PPV_ARGS(&pSW))))
-        return 0;
+                                IID_PPV_ARGS(&windows)))) return false;
     long count = 0;
-    pSW->get_Count(&count);
-    pSW->Release();
-    return static_cast<int>(count);
+    windows->get_Count(&count);
+    for (long i = 0; i < count; ++i) {
+        VARIANT index = {};
+        index.vt = VT_I4;
+        index.lVal = i;
+        IDispatch* dispatch = nullptr;
+        IWebBrowser2* browser = nullptr;
+        if (SUCCEEDED(windows->Item(index, &dispatch)) && dispatch) {
+            if (SUCCEEDED(dispatch->QueryInterface(IID_PPV_ARGS(&browser)))) {
+                SHANDLE_PTR handle = 0;
+                browser->get_HWND(&handle);
+                if ((HWND)(ULONG_PTR)handle == primary) {
+                    IUnknown* identity = nullptr;
+                    if (SUCCEEDED(browser->QueryInterface(IID_PPV_ARGS(&identity))))
+                        tabs.push_back(identity);
+                }
+                browser->Release();
+            }
+            dispatch->Release();
+        }
+    }
+    windows->Release();
+    return !tabs.empty();
 }
 
 // ---------------------------------------------------------------------------
 // COM: Navigate the most recently added tab to the target path
 // ---------------------------------------------------------------------------
 static bool NavigateNewTab(HWND primaryHwnd, const std::wstring& path,
-                           int prevCount) {
+                           const std::vector<IUnknown*>& previousTabs) {
     IShellWindows* pSW = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL,
                                 IID_PPV_ARGS(&pSW))))
@@ -350,12 +410,13 @@ static bool NavigateNewTab(HWND primaryHwnd, const std::wstring& path,
 
             if (reinterpret_cast<HWND>(static_cast<ULONG_PTR>(hwndPtr)) ==
                 primaryHwnd) {
-                // Only navigate empty/home tabs to avoid clobbering
-                BSTR url = nullptr;
-                pBrowser->get_LocationURL(&url);
-                bool isEmptyOrNew =
-                    (!url || wcslen(url) == 0 || i >= prevCount);
-                if (url) SysFreeString(url);
+                IUnknown* identity = nullptr;
+                bool isEmptyOrNew = false;
+                if (SUCCEEDED(pBrowser->QueryInterface(IID_PPV_ARGS(&identity)))) {
+                    isEmptyOrNew = std::find(previousTabs.begin(), previousTabs.end(),
+                                             identity) == previousTabs.end();
+                    identity->Release();
+                }
 
                 if (isEmptyOrNew) {
                     VARIANT target;
@@ -400,7 +461,17 @@ static bool NavigateNewTab(HWND primaryHwnd, const std::wstring& path,
 
                     Wh_Log(L"Navigate2 [%d] hr=0x%08X", static_cast<int>(i),
                            hr);
-                    success = SUCCEEDED(hr);
+                    // Keep the source window until the destination has actually
+                    // reached the requested folder, not just accepted Navigate2.
+                    for (int attempt = 0; SUCCEEDED(hr) && attempt < 40 &&
+                         !g_stopping.load(); ++attempt) {
+                        const auto actual = GetDocumentFolderPath(pBrowser);
+                        if (!actual.empty() && _wcsicmp(actual.c_str(), path.c_str()) == 0) {
+                            success = true;
+                            break;
+                        }
+                        Sleep(50);
+                    }
 
                     pBrowser->Release();
                     pDisp->Release();
@@ -424,12 +495,33 @@ static DWORD WINAPI RedirectThread(LPVOID param) {
     HWND  primary = info->primaryWindow;
     delete info;
 
-    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
+    struct WorkerGuard {
+        bool locked = false;
+        ~WorkerGuard() {
+            if (locked) ReleaseMutex(g_redirectMutex);
+            --g_workers;
+        }
+    } guard;
+    while (!g_stopping.load()) {
+        DWORD wait = WaitForSingleObject(g_redirectMutex, 50);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+            guard.locked = true;
+            break;
+        }
+        if (wait == WAIT_FAILED) break;
+    }
+    if (!guard.locked || g_stopping.load()) {
+        AbortRedirect(newWnd);
+        return 0;
+    }
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
+        AbortRedirect(newWnd);
         return 1;
+    }
 
     // Wait for the new window to finish navigating (max ~2s)
     std::wstring path;
-    for (int attempt = 0; attempt < 40 && IsWindow(newWnd); attempt++) {
+    for (int attempt = 0; attempt < 80 && IsWindow(newWnd) && !g_stopping.load(); attempt++) {
         Sleep(50);
         path = GetExplorerWindowPath(newWnd);
         if (!path.empty()) break;
@@ -454,34 +546,29 @@ static DWORD WINAPI RedirectThread(LPVOID param) {
         return 0;
     }
 
-    // Snapshot tab count before creating a new tab
-    int prevCount = GetShellWindowCount() - 1;
-
-    // Close the duplicate window (already hidden via WS_VISIBLE strip)
-    PostMessageW(newWnd, WM_CLOSE, 0, 0);
-
-    // Create a new tab via internal WM_COMMAND
+    // Serialize redirects across Explorer processes, and identify only the
+    // tab created for this request. Never overwrite a pre-existing Home tab.
+    std::vector<IUnknown*> previousTabs;
     HWND shellTab = FindWindowExW(primary, nullptr, WC_SHELLTAB, nullptr);
-    if (!shellTab) {
-        Wh_Log(L"ShellTabWindowClass not found on primary %p", primary);
+    bool navigated = false;
+    if (shellTab && SnapshotTabs(primary, previousTabs) &&
+        PostMessageW(shellTab, WM_COMMAND, CMD_NEW_TAB, 0)) {
+        for (int wait = 0; wait < 40 && !g_stopping.load() &&
+             IsWindow(newWnd) && IsWindow(primary); ++wait) {
+            Sleep(100);
+            navigated = NavigateNewTab(primary, path, previousTabs);
+            if (navigated) break;
+        }
+    }
+    for (auto* tab : previousTabs) tab->Release();
+    if (!navigated) {
+        Wh_Log(L"Redirect failed; preserving source window %p", newWnd);
+        AbortRedirect(newWnd);
         CoUninitialize();
         return 0;
     }
-    PostMessageW(shellTab, WM_COMMAND, CMD_NEW_TAB, 0);
-
-    // Wait for the new tab to register in IShellWindows (max ~3s)
-    bool navigated = false;
-    for (int wait = 0; wait < 30; wait++) {
-        Sleep(100);
-        if (GetShellWindowCount() > prevCount) {
-            navigated = NavigateNewTab(primary, path, prevCount);
-            break;
-        }
-    }
-
-    // Fallback: try navigating the last matching entry
-    if (!navigated)
-        navigated = NavigateNewTab(primary, path, 0);
+    RemovePropW(newWnd, kRedirectPending);
+    PostMessageW(newWnd, WM_CLOSE, 0, 0);
 
     // Bring primary window to foreground
     if (IsIconic(primary))
@@ -526,7 +613,10 @@ HWND WINAPI CreateWindowExW_Hook(DWORD dwExStyle, LPCWSTR lpClassName,
         return original();
     }
 
+    if (g_stopping.load()) return original();
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     HWND existing = FindExistingExplorer(nullptr);
+    if (SUCCEEDED(com)) CoUninitialize();
 
     // First window
     if (!existing) {
@@ -553,13 +643,20 @@ HWND WINAPI CreateWindowExW_Hook(DWORD dwExStyle, LPCWSTR lpClassName,
                        GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED);
         SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
 
-        g_lastPrimaryWindow = hwnd;
+        SetPropW(hwnd, kRedirectPending, reinterpret_cast<HANDLE>(1));
 
         // Redirect — window is transparent, thread will close it
         auto* ri = new RedirectInfo{hwnd, existing};
+        ++g_workers;
         HANDLE hThread =
             CreateThread(nullptr, 0, RedirectThread, ri, 0, nullptr);
-        if (hThread) CloseHandle(hThread);
+        if (hThread) {
+            CloseHandle(hThread);
+        } else {
+            --g_workers;
+            delete ri;
+            AbortRedirect(hwnd);
+        }
     }
 
     return hwnd;
@@ -569,7 +666,7 @@ HWND WINAPI CreateWindowExW_Hook(DWORD dwExStyle, LPCWSTR lpClassName,
 // Hook: ShowWindow — prevent the redirected window from flashing
 // ---------------------------------------------------------------------------
 BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
-    if (g_creatingExplorerWindow || hWnd == g_lastPrimaryWindow) {
+    if (g_creatingExplorerWindow || GetPropW(hWnd, kRedirectPending)) {
         WCHAR className[64];
         if (GetClassNameW(hWnd, className, ARRAYSIZE(className)) &&
             wcscmp(className, WC_CABINET) == 0) {
@@ -586,6 +683,9 @@ BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
 // Mod lifecycle
 // ---------------------------------------------------------------------------
 BOOL Wh_ModInit() {
+    g_redirectMutex = CreateMutexW(nullptr, FALSE,
+        L"Local\\Windhawk.ExplorerSingleWindowTabs.Redirect");
+    if (!g_redirectMutex) return FALSE;
     Wh_SetFunctionHook(reinterpret_cast<void*>(CreateWindowExW),
                         reinterpret_cast<void*>(CreateWindowExW_Hook),
                         reinterpret_cast<void**>(&CreateWindowExW_Original));
@@ -595,4 +695,11 @@ BOOL Wh_ModInit() {
     return TRUE;
 }
 
-void Wh_ModUninit() {}
+void Wh_ModBeforeUninit() {
+    g_stopping = true;
+    while (g_workers.load()) Sleep(10);
+}
+
+void Wh_ModUninit() {
+    if (g_redirectMutex) CloseHandle(g_redirectMutex);
+}
